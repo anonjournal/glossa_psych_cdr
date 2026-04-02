@@ -1,0 +1,897 @@
+---
+title: "Experiment 2 Analysis"
+output: html_document
+---
+
+## Set Up
+
+```{r}
+#clear workspace
+rm(list=ls())
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.width = 14)
+```
+
+```{r, message=FALSE, include=FALSE, warning=FALSE}
+#colour blind friendly colour palette for dataviz.
+cbPalette <- c("#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7")
+```
+
+```{r, message=FALSE, include=FALSE, warning=FALSE}
+#custom functions
+
+#get model output as latex
+mod_out <- function(model_name) {
+  # Ensure the model is of class 'lmerMod'
+  class(model_name) <- "lmerMod"
+  
+  # Generate LaTeX output with stargazer
+  stargazer(model_name,
+            star.cutoffs = c(0.05, 0.01, 0.001), 
+            digits = 2, 
+            no.space = TRUE, 
+            omit.stat = "LL", 
+            single.row = TRUE, 
+            align = TRUE, 
+            header = FALSE, 
+            intercept.bottom = FALSE)
+}
+
+#output summary stats as latex
+sum_tbl <- function(combined_data) {
+  summary_table <- combined_data %>%
+    group_by(Condition) %>%
+    summarise(
+      Mean_PP = mean(PP.RESID, na.rm = TRUE),
+      SD_PP = sd(PP.RESID, na.rm = TRUE),
+      Mean_VP = mean(VP.RESID, na.rm = TRUE),
+      SD_VP = sd(VP.RESID, na.rm = TRUE),
+      Mean_SPILL = mean(SPILL.RESID, na.rm = TRUE),
+      SD_SPILL = sd(SPILL.RESID, na.rm = TRUE)
+    ) %>%
+    ungroup() %>%
+    mutate(across(where(is.numeric), ~ round(.x, 2))) %>%
+    kable(format = "latex", booktabs = TRUE,
+          col.names = c("Condition", "Mean (ms)", "SD (ms)", 
+                        "Mean (ms)", "SD (ms)", 
+                        "Mean (ms)", "SD (ms)")) %>%
+    kable_styling(latex_options = c("striped", "hold_position")) %>%
+    add_header_above(c(" " = 1, "PP Region" = 2, "VP Region" = 2, "SPILL Region" = 2))
+  
+  cat(summary_table)
+}
+```
+
+
+```{r, message=FALSE, include=FALSE, warning=FALSE}
+#load packages
+library(tidyverse)      #for tidying and wrangling
+library(lme4)           #for LMM building
+library(lmerTest)       #for better output from LMMs
+library(emmeans)        #for our planned comparisons
+library(performance)    #check model assumptions
+library(buildmer)       #assists with iterating through covariates and ixns
+library(texreg)         #for LaTeX table output
+library(kableExtra)     #table formatting
+library(xtable)         #table outputs
+library(stargazer)      #lmm output
+library(patchwork)      #for plotting
+library(scales)         #aesthetics
+library(ggthemes)       #aesthetics
+```
+
+```{r, message=FALSE, include=FALSE, warning=FALSE}
+#control scientific notation - makes reading p-values easier
+options("scipen" = 9999, "digits" = 10)
+#increase no. of calcs for emmeans functions
+emm_options(pbkrtest.limit = 10000,
+            lmerTest.limit = 10000)
+```
+
+```{r, message=FALSE}
+#load in pre-tidied and wrangled dataset
+exp2_tidied <- read_csv("exp2_tidied.csv")
+```
+
+## Wrangling
+
+```{r}
+#factorising
+exp2_tidied <- exp2_tidied %>%
+  mutate(Participant = factor(Participant),
+         RestrictorType = factor(RestrictorType), 
+         RestrictorPosition = factor(RestrictorPosition), 
+         StimID = factor(StimID)) %>%
+  mutate(TrialN_C = scale(TrialN, scale = FALSE))
+```
+
+```{r}
+#deviation coding factors
+contrasts(exp2_tidied$RestrictorType) <- matrix(c(.5, -.5))
+contrasts(exp2_tidied$RestrictorPosition) <- matrix(c(.5, -.5))
+```
+
+## Descriptives & dataviz for RTs for each chunk
+
+```{r, message=FALSE, warning=FALSE}
+#pull out chunk names
+roi_columns <- grep("^C\\d+\\.RT.RESID$|^SPILL\\.RT.RESID$", names(exp2_tidied), value = TRUE)
+
+chunks_data <- exp2_tidied %>%
+  pivot_longer(cols = all_of(roi_columns), 
+               names_to = "Chunk", 
+               values_to = "ReadingTime") %>%
+  group_by(Condition, Chunk) %>%
+  summarise(
+    mean_RT = mean(ReadingTime),
+    sd_RT = sd(ReadingTime),
+    se_RT = sd_RT / sqrt(n())
+  ) %>%
+  separate(Condition, into = c("RestrictorPosition", "RestrictorType"), remove = FALSE) %>%
+  mutate(ChunkLabel = case_when(
+    RestrictorPosition == "EXT" & Chunk == "C1.RT.RESID" ~ "EVERY",
+    RestrictorPosition == "EXT" & Chunk == "C2.RT.RESID" ~ "NP",
+    RestrictorPosition == "EXT" & Chunk == "C3.RT.RESID" ~ "VP",
+    RestrictorPosition == "EXT" & Chunk == "C4.RT.RESID" ~ "PP",
+    RestrictorPosition == "EXT" & Chunk == "SPILL.RESID.RESID" ~ "SPILL",
+    RestrictorPosition == "INT" & Chunk == "C1.RT.RESID" ~ "EVERY",
+    RestrictorPosition == "INT" & Chunk == "C2.RT.RESID" ~ "NP",
+    RestrictorPosition == "INT" & Chunk == "C3.RT.RESID" ~ "PP",
+    RestrictorPosition == "INT" & Chunk == "C4.RT.RESID" ~ "VP",
+    RestrictorPosition == "INT" & Chunk == "SPILL.RESID.RESID" ~ "SPILL",
+    TRUE ~ Chunk  # Default case, if no specific condition
+  ))
+```
+
+```{r}
+#plots
+ext_chunks_plot <- chunks_data %>%
+  filter(RestrictorPosition == "EXT") %>%
+  ggplot(aes(x = Chunk, y = mean_RT, group = RestrictorType, color = RestrictorType)) +
+  geom_ribbon(aes(ymin = mean_RT - se_RT, ymax = mean_RT + se_RT, group = RestrictorType), 
+              fill = "grey", alpha = 0.2, linetype = "blank") +
+  geom_line(aes(linetype = RestrictorType), linewidth = 1) +  
+  geom_point(aes(shape = RestrictorType), size = 3) +  
+  scale_y_continuous(name = "Mean Reading Time (ms.)") +
+  theme_classic(base_size = 20, base_family = "Helvetica") +
+  scale_colour_manual(values = cbPalette) +  
+  facet_grid(vars(RestrictorPosition), switch = "y") +
+  theme(
+        strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black")) +
+  scale_x_discrete(labels = c("EVERY", "NP", "VP", "PP", "SPILL"))
+
+int_chunks_plot <- chunks_data %>%
+  filter(RestrictorPosition == "INT") %>%
+  ggplot(aes(x = Chunk, y = mean_RT, group = RestrictorType, color = RestrictorType)) +
+  geom_ribbon(aes(ymin = mean_RT - se_RT, ymax = mean_RT + se_RT, group = RestrictorType), 
+              fill = "grey", alpha = 0.2, linetype = "blank") +
+  geom_line(aes(linetype = RestrictorType), linewidth = 1) +  
+  geom_point(aes(shape = RestrictorType), size = 3) +  
+  scale_y_continuous(name = "Mean Reading Time (ms.)") +
+  theme_classic(base_size = 20, base_family = "Helvetica") +
+  scale_colour_manual(values = cbPalette) +  
+  facet_grid(vars(RestrictorPosition), switch = "y") +
+  theme(
+        strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black")) +
+  scale_x_discrete(labels = c("EVERY", "NP", "PP", "VP", "SPILL"))
+```
+
+```{r}
+#combine plots
+ext_chunks_plot + 
+  int_chunks_plot + 
+  plot_layout(ncol = 1,
+              guides = "collect",
+              axis_titles = "collect")
+```
+
+```{r}
+#output summary stats
+sum_tbl(exp2_tidied)
+```
+
+## Reading Time Analysis for Preposition Phrase
+
+```{r}
+#dataviz for condition.
+pp_viz <- exp2_tidied %>%
+  filter(
+    PP.RESID >
+      quantile(PP.RESID, .01, na.rm = TRUE),
+    PP.RESID <
+      quantile(PP.RESID, .99, na.rm = TRUE)
+  ) %>%
+  ggplot(aes(x = RestrictorType, #group by condition on x axis
+             y = PP.RESID, #log RTs on y axis
+             fill = RestrictorType)) + #colour by condition
+  theme_light(base_size = 25, #default font size
+              base_line_size = .5, #default line weight
+              base_rect_size = 1, #default polygon border weight
+              base_family = "Helvetica") + #font family Helvetica
+  geom_violin(trim = FALSE) + #violin, don't trim ends
+  geom_boxplot(width = 0.3, #boxplot
+               outlier.shape = NA) + #don't show outlier dots
+  scale_fill_manual(values = cbPalette) + #colour blind friendly palette
+  labs(title = "PP Reading Times (ms.)",
+       y = "Residual Reading Time (ms.)",
+       x = NULL) +
+  facet_wrap(~RestrictorPosition) +
+  theme(legend.background = element_rect(color = "black", linewidth = 1), #box around legend
+        plot.title = element_text(hjust = 0.5, size = 30), #center title, title font size
+        legend.position = "bottom") + #legend at bottom
+  coord_flip() + #flip coordinates so it's horizontal
+  theme(legend.background = element_rect(color = "black", linewidth = 1),
+        plot.title = element_text(hjust = 0.5, size = 25),
+        strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black"))
+pp_viz
+```
+
+### Modelling
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model
+set.seed(9876)
+pp.blmr1 <- buildmer(PP.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                       (1 + RestrictorType * RestrictorPosition | Participant) +
+                       (1 + RestrictorType * RestrictorPosition | StimID),
+                     buildmerControl = buildmerControl(include = 
+                                                         ~ RestrictorType * RestrictorPosition), #inc. ixn.
+                     data = exp2_tidied)
+```
+
+```{r}
+#model summary
+summary(pp.blmr1)
+```
+
+```{r}
+#pp.blmr1 manual model
+pp.mod1 <- lmer(PP.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                  (1 + RestrictorPosition + RestrictorType | Participant),
+                data = exp2_tidied)
+summary(pp.mod1) #OK, main fx of RestrictorType and RestrictorPosition
+```
+
+```{r}
+#check model
+check_model(pp.mod1) #OK
+```
+
+```{r}
+#summary
+mod_out(pp.mod1)
+```
+
+```{r}
+#checking that EXT conditions are slower than INT conditions overall
+pp_emms_pos1 <- emmeans(pp.mod1,
+                       pairwise ~ RestrictorPosition,
+                       adjust = "none") #only one comparison made
+#print
+pp_emms_pos1
+```
+
+```{r}
+#looking to see whether OTH > SUB overall
+pp_emms_type1 <- emmeans(pp.mod1,
+                       pairwise ~ RestrictorType,
+                       adjust = "none") #only one comparison made
+#print
+pp_emms_type1
+```
+
+```{r}
+#emms
+pp_emms_simple1 <- emmeans(pp.mod1,
+                           pairwise ~ RestrictorType | RestrictorPosition,
+                           adjust = "none")
+pp_emms_simple1
+```
+
+```{r, message=FALSE}
+#plot it (nb: no ixn observed, just for dataviz)
+pp_emms_ixn_plot1 <- emmip(pp.mod1, 
+                         RestrictorType ~ RestrictorPosition,
+                         CIs = TRUE,
+                         CIarg = list(lwd = 0.8)) +
+  scale_colour_manual(values = cbPalette) +
+  labs(
+    y = "Estimated Marginal Mean Reading Time (ms)",
+    x = "RestrictorPosition",
+    colour = "RestrictorType"
+  ) +
+  theme_classic(base_size = 18, 
+                base_family = "Helvetica") +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 14),
+  )
+#print chart
+pp_emms_ixn_plot1
+```
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model with raw data
+set.seed(9876)
+pp.blmr2 <- buildmer(PP.RT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                       (1 + RestrictorType * RestrictorPosition | Participant) +
+                       (1 + RestrictorType * RestrictorPosition | StimID),
+                     buildmerControl = buildmerControl(include = 
+                                                         ~ RestrictorType * RestrictorPosition), #inc. ixn.
+                     data = exp2_tidied)
+```
+
+```{r}
+#model summary
+summary(pp.blmr2)
+```
+
+```{r}
+#manual model
+pp.mod2 <- lmer(PP.RT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                  (1 + RestrictorType | Participant),
+                data = exp2_tidied)
+summary(pp.mod2) #OK, main fx of RestrictorType and RestrictorPosition
+```
+
+```{r}
+#check model
+check_model(pp.mod2) #OK
+```
+
+```{r}
+#summary
+mod_out(pp.mod2)
+```
+
+```{r}
+#checking that EXT conditions are slower than INT conditions overall
+pp_emms_pos2 <- emmeans(pp.mod2,
+                       pairwise ~ RestrictorPosition,
+                       adjust = "none") #only one comparison made
+#print
+pp_emms_pos2
+```
+
+```{r}
+#looking to see whether OTH > SUB overall
+pp_emms_type2 <- emmeans(pp.mod2,
+                       pairwise ~ RestrictorType,
+                       adjust = "none") #only one comparison made
+#print
+pp_emms_type2
+```
+
+```{r}
+#emms
+pp_emms_simple2 <- emmeans(pp.mod2,
+                           pairwise ~ RestrictorType | RestrictorPosition,
+                           adjust = "none")
+pp_emms_simple2
+```
+
+```{r}
+#plot it (nb: no ixn observed, just for dataviz)
+pp_emms_ixn_plot2 <- emmip(pp.mod2, 
+                         RestrictorType ~ RestrictorPosition,
+                         CIs = TRUE,
+                         CIarg = list(lwd = 0.8)) +
+  scale_colour_manual(values = cbPalette) +
+  labs(
+    y = "Estimated Marginal Mean Reading Time (ms)",
+    x = "RestrictorPosition",
+    colour = "RestrictorType"
+  ) +
+  theme_classic(base_size = 18, 
+                base_family = "Helvetica") +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 14),
+  )
+#print chart
+pp_emms_ixn_plot2
+```
+
+### Look at trials
+
+```{r}
+#look at trials - may be that there's an interaction with TrialN here
+pp_trials_viz <- exp2_tidied %>%
+  ggplot(aes(x = TrialN, y = PP.RESID, color = RestrictorType, linetype = RestrictorType)) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(x = "Trial Number", y = "Reading Time (ms.)") +
+  theme_classic(base_size = 25) +
+theme(strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black")) +
+  scale_colour_manual(values = cbPalette) +
+  facet_wrap(~RestrictorPosition)
+pp_trials_viz
+```
+
+```{r, results=FALSE, message=FALSE}
+#ixn model
+set.seed(9876)
+pp.blmr3 <- buildmer(PP.RESID ~ RestrictorType * RestrictorPosition * TrialN +
+                  (1 + RestrictorType * RestrictorPosition | Participant) +
+                   (1 + RestrictorType * RestrictorPosition | StimID),
+                data = exp2_tidied)
+```
+
+```{r}
+summary(pp.blmr3) #OK, main fx of RestrictorType and RestrictorPosition
+```
+
+```{r}
+#manual model
+pp.mod4 <- lmer(PP.RESID ~ RestrictorType * RestrictorPosition * TrialN +
+                  (1 + RestrictorPosition + RestrictorType | Participant),
+                data = exp2_tidied)
+summary(pp.mod4)
+```
+
+```{r}
+#check model
+check_model(pp.mod4)
+```
+
+```{r}
+#model output
+mod_out(pp.mod4)
+```
+
+```{r}
+#checking that EXT conditions are slower than INT conditions overall
+pp_emms_pos.TRIALS <- emmeans(pp.mod4,
+                       pairwise ~ RestrictorPosition,
+                       adjust = "none") #only one comparison made
+#print
+pp_emms_pos.TRIALS
+```
+
+```{r}
+#looking to see whether OTH > SUB overall
+pp_emms_type.TRIALS <- emmeans(pp.mod4,
+                       pairwise ~ RestrictorType,
+                       adjust = "none")
+#print
+pp_emms_type.TRIALS
+```
+
+```{r}
+#emms
+pp_emms_simple.TRIALS <- emmeans(pp.mod4, pairwise ~ RestrictorType | RestrictorPosition,
+                   adjust = "bonferroni")
+pp_emms_simple.TRIALS
+```
+
+```{r}
+#generate sequence of trials
+trial_seq <- seq(min(exp2_tidied$TrialN), max(exp2_tidied$TrialN), length.out = 100)
+
+#predict RTs for levels of TrialN given ixn
+predicted_data <- emmeans(pp.mod4, ~ RestrictorType * RestrictorPosition * TrialN, 
+                          at = list(TrialN = trial_seq), type = "response")
+
+#convert to df for dataviz
+pred_df <- as.data.frame(predicted_data)
+```
+
+```{r}
+#plot predicted RTs over trials - the adaptation rate is different
+pp_trials_pred_viz <- pred_df %>%
+  ggplot(aes(x = TrialN, y = emmean, color = RestrictorType, linetype = RestrictorType)) +
+  geom_line(size = 1.2) +
+  geom_ribbon(aes(ymin = emmean - SE, ymax = emmean + SE, fill = RestrictorType), alpha = 0.2) +
+  scale_colour_manual(values = cbPalette) +
+  scale_fill_manual(values = cbPalette) +
+  labs(title = "Model-Predicted PP Reading Time Over Trials",
+       y = "Predicted Reading Time (ms)",
+       x = "Trial Number") +
+  facet_grid(~RestrictorPosition) +
+  theme_light(base_size = 25) +
+  theme(plot.title = element_text(size = 30, hjust = 0.5),
+        legend.background = element_rect(color = "black", linewidth = 1),
+        legend.position = "bottom")
+pp_trials_pred_viz
+```
+
+```{r}
+#plot it
+pp_emms_ixn_plot3 <- emmip(pp.mod4, 
+                         RestrictorType ~ RestrictorPosition,
+                         CIs = TRUE,
+                         CIarg = list(lwd = 0.8)) +
+  scale_colour_manual(values = cbPalette) +
+  labs(
+    y = "Estimated Marginal Mean Reading Time (ms)",
+    x = "RestrictorPosition",
+    colour = "RestrictorType"
+  ) +
+  theme_classic(base_size = 18, 
+                base_family = "Helvetica") +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 14),
+  )
+#print chart
+pp_emms_ixn_plot3
+```
+
+## Reading Time Analysis for Verb Phrase
+
+```{r}
+#dataviz for condition
+vp_viz <- exp2_tidied %>%
+  filter(
+    VP.RESID >
+      quantile(VP.RESID, .01, na.rm = TRUE),
+    VP.RESID <
+      quantile(VP.RESID, .99, na.rm = TRUE)
+  ) %>%
+  ggplot(aes(x = RestrictorType, #group by condition on x axis
+             y = VP.RESID, #log RTs on y axis
+             fill = RestrictorType)) + #colour by condition
+  theme_light(base_size = 25, #default font size
+              base_line_size = .5, #default line weight
+              base_rect_size = 1, #default polygon border weight
+              base_family = "Helvetica") + #font family Helvetica
+  geom_violin(trim = FALSE) + #violin, don't trim ends
+  geom_boxplot(width = 0.3, #boxplot
+               outlier.shape = NA) + #don't show outlier dots
+  scale_fill_manual(values = cbPalette) + #colour blind friendly palette
+  labs(title = "VP Reading Times (ms.)",
+       y = "Residual Reading Time (ms.)",
+       x = NULL) +
+  facet_wrap(~RestrictorPosition) +
+  theme(legend.background = element_rect(color = "black", linewidth = 1), #box around legend
+        plot.title = element_text(hjust = 0.5, size = 30), #center title, title font size
+        legend.position = "bottom") + #legend at bottom
+  coord_flip() + #flip coordinates so it's horizontal
+  theme(legend.background = element_rect(color = "black", linewidth = 1),
+        plot.title = element_text(hjust = 0.5, size = 25),
+        strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black"))
+vp_viz
+```
+
+### Modelling
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model first
+set.seed(9876)
+vp.blmr1 <- buildmer(VP.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                       (1 + RestrictorType * RestrictorPosition | Participant) +
+                       (1 + RestrictorType * RestrictorPosition | StimID),
+                     buildmerControl = buildmerControl(include = 
+                                                         ~ RestrictorType * RestrictorPosition), #inc. ixn.
+                     data = exp2_tidied)
+```
+
+```{r}
+#model summary
+summary(vp.blmr1)
+```
+
+```{r}
+#buildmer manual
+vp.mod1 <- lmer(VP.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                  (1 + RestrictorPosition | Participant),
+                data = exp2_tidied)
+summary(vp.mod1) #OK, ixn. and pos fx
+```
+
+```{r}
+#check model
+check_model(vp.mod1) #OK
+```
+
+```{r}
+mod_out(vp.mod1)
+```
+
+```{r}
+#emms
+vp_emms1 <- emmeans(vp.mod1, ~ RestrictorType * RestrictorPosition,
+                   adjust = "none") #we'll adjust when doing contrasts
+vp_emms1
+```
+
+```{r}
+#contrasts
+contrast(vp_emms1,
+         adjust = "tukey",
+         "pairwise") %>%
+  xtable()
+```
+
+```{r}
+#plot it
+vp_emms_ixn_plot1 <- emmip(vp.mod1, 
+                         RestrictorType ~ RestrictorPosition,
+                         CIs = TRUE,
+                         CIarg = list(lwd = 0.8)) +
+  scale_colour_manual(values = cbPalette) +
+  labs(
+    y = "Estimated Marginal Mean Reading Time (ms)",
+    x = "RestrictorPosition",
+    colour = "RestrictorType"
+  ) +
+  theme_classic(base_size = 18, 
+                base_family = "Helvetica") +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 13),
+    axis.title = element_text(size = 16),
+    axis.text = element_text(size = 14),
+  )
+#print chart
+vp_emms_ixn_plot1
+```
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model first
+set.seed(9876)
+vp.blmr2 <- buildmer(VP.RT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                       (1 + RestrictorType * RestrictorPosition | Participant) +
+                       (1 + RestrictorType * RestrictorPosition | StimID),
+                     buildmerControl = buildmerControl(include = 
+                                                         ~ RestrictorType * RestrictorPosition), #inc. ixn.
+                     data = exp2_tidied)
+```
+
+```{r}
+#model summary
+summary(vp.blmr2)
+```
+
+```{r}
+#buildmer manual
+vp.mod2 <- lmer(VP.RT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                  (1 | Participant),
+                data = exp2_tidied)
+summary(vp.mod2) #OK, ixn. and pos fx
+```
+
+```{r}
+#check model
+check_model(vp.mod2) #OK
+```
+
+```{r}
+mod_out(vp.mod2)
+```
+
+```{r}
+#emms
+vp_emms2 <- emmeans(vp.mod2, ~ RestrictorType * RestrictorPosition,
+                   adjust = "none") #we'll adjust when doing contrasts
+vp_emms2
+```
+
+```{r}
+#contrasts
+contrast(vp_emms2,
+         adjust = "tukey",
+         "pairwise") %>%
+  xtable()
+```
+
+```{r}
+#plot it
+vp_ixn_plot2 <- emmip(vp.mod2,
+                     RestrictorType ~ RestrictorPosition,
+                     CIs = TRUE,
+                     CIarg = list(lwd = .5,
+                                  alpha = 1)) +
+  scale_colour_manual(values = cbPalette) + #colour blind friendly palette
+  labs(title = "VP EMM Reading Times Interaction Plot",
+       y = "Estimated Marginal Mean Reading Time (ms.)",
+       x = "RestrictorPosition") + #set up labels/title
+  theme_light(base_size = 25, #default font size
+              base_line_size = .5, #default line weight
+              base_rect_size = 1, #default polygon border weight
+              base_family = "Helvetica") + #font family Helvetica
+  theme(plot.title = element_text(size = 30, #title font size
+                                  hjust = 0.5), #center title
+        legend.background = element_rect(color = "black", linewidth = 1), #box around legend
+        legend.position = "bottom") #legend at bottom
+vp_ixn_plot2
+```
+
+## Look at SPILL Region
+
+```{r}
+#dataviz for condition
+spill_viz <- exp2_tidied %>%
+  filter(
+    SPILL.RESID >
+      quantile(SPILL.RESID, .01, na.rm = TRUE),
+    SPILL.RESID <
+      quantile(SPILL.RESID, .99, na.rm = TRUE)
+  ) %>%
+  ggplot(aes(x = RestrictorType, #group by condition on x axis
+             y = SPILL.RESID, #log RTs on y axis
+             fill = RestrictorType)) + #colour by condition
+  theme_light(base_size = 25, #default font size
+              base_line_size = .5, #default line weight
+              base_rect_size = 1, #default polygon border weight
+              base_family = "Helvetica") + #font family Helvetica
+  geom_violin(trim = FALSE) + #violin, don't trim ends
+  geom_boxplot(width = 0.3, #boxplot
+               outlier.shape = NA) + #don't show outlier dots
+  scale_fill_manual(values = cbPalette) + #colour blind friendly palette
+  labs(title = "SPILL Reading Times (ms.)",
+       y = "Residual Reading Time (ms.)",
+       x = NULL) +
+  facet_wrap(~RestrictorPosition) +
+  theme(legend.background = element_rect(color = "black", linewidth = 1), #box around legend
+        plot.title = element_text(hjust = 0.5, size = 30), #center title, title font size
+        legend.position = "bottom") + #legend at bottom
+  coord_flip() + #flip coordinates so it's horizontal
+  theme(legend.background = element_rect(color = "black", linewidth = 1),
+        plot.title = element_text(hjust = 0.5, size = 25),
+        strip.background = element_rect(fill = "grey90"),
+        strip.text = element_text(colour = "black"))
+spill_viz
+```
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model first
+set.seed(9876)
+spill.blmr1 <- buildmer(SPILL.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                          (1 + RestrictorType * RestrictorPosition | Participant) +
+                          (1 + RestrictorType * RestrictorPosition | StimID),
+                        buildmerControl = buildmerControl(include = ~RestrictorType*RestrictorPosition),
+                        data = exp2_tidied)
+```
+
+```{r}
+summary(spill.blmr1) #marginal RestrictorType fx
+```
+
+```{r}
+#manual model
+spill.mod1 <- lmer(SPILL.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                     (1 | Participant),
+                   data = exp2_tidied)
+summary(spill.mod1) #marginal RestrictorType fx
+```
+
+```{r}
+#model output
+mod_out(spill.mod1)
+```
+
+```{r}
+#spill emms
+spill_emms1 <- emmeans(spill.mod1, pairwise ~ RestrictorType, 
+                      adjust = "none")
+spill_emms1
+```
+
+```{r, results=FALSE, message=FALSE}
+#building a buildmer model first - raw RTs
+set.seed(9876)
+spill.blmr2 <- buildmer(SPILL.RT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                          (1 + RestrictorType * RestrictorPosition | Participant) +
+                          (1 + RestrictorType * RestrictorPosition | StimID),
+                        buildmerControl = buildmerControl(include = ~RestrictorType*RestrictorPosition),
+                        data = exp2_tidied)
+```
+
+```{r}
+summary(spill.blmr2) #marginal RestrictorType fx
+```
+
+```{r}
+#manual model
+spill.mod2 <- lmer(SPILL.RESID ~ RestrictorType * RestrictorPosition + TrialN_C +
+                     (1 | Participant),
+                   data = exp2_tidied)
+summary(spill.mod2) #marginal RestrictorType fx
+```
+
+```{r}
+#model output
+mod_out(spill.mod2)
+```
+
+```{r}
+#spill emms
+spill_emms2 <- emmeans(spill.mod2, pairwise ~ RestrictorType, 
+                      adjust = "none")
+spill_emms2
+```
+
+## COMPQs
+
+### Accuracy
+
+```{r, results=FALSE, message=FALSE}
+#binomial model
+set.seed(9876)
+compacc.blmr1 <- buildmer(CompAcc ~ RestrictorType * RestrictorPosition + TrialN_C +
+                            (1 +  RestrictorType * RestrictorPosition | Participant) +
+                            (1 +  RestrictorType * RestrictorPosition | StimID),
+                          family = "binomial",
+                          data = exp2_tidied)
+```
+
+```{r}
+summary(compacc.blmr1) #no fx
+```
+
+### Response Time
+
+```{r, results=FALSE, message=FALSE}
+set.seed(9876)
+comprt.blmr1 <- buildmer(CompRT ~ RestrictorType * RestrictorPosition + TrialN_C +
+                           (1 +  RestrictorType * RestrictorPosition | Participant) +
+                           (1 +  RestrictorType * RestrictorPosition | StimID),
+                         data = exp2_tidied)
+```
+
+```{r}
+summary(comprt.blmr1) #RestrictorType fx (OTH > SUB)
+```
+
+```{r}
+#emms
+comprt_emms <- emmeans(comprt.blmr1@model, 
+                       pairwise ~ RestrictorType, 
+                       adjust = "tukey") #RTs slower in OTH conditions
+comprt_emms
+```
+
+## Look at LOOKED vs. SEEMED
+
+```{r}
+percept.lm1 <- lm(PP.RESID ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm1) #nothing
+```
+
+```{r}
+percept.lm2 <- lm(VP.RESID ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm2) #nothing
+```
+
+```{r}
+percept.lm3 <- lm(SPILL.RESID ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm3) #nothing
+```
+
+```{r}
+percept.lm4 <- lm(PP.RT ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm1) #nothing
+```
+
+```{r}
+percept.lm5 <- lm(VP.RT ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm2) #nothing
+```
+
+```{r}
+percept.lm6 <- lm(SPILL.RT ~ LOOK_SEEM + TrialN_C,
+                  data = exp2_tidied)
+summary(percept.lm3) #nothing
+```
